@@ -1,0 +1,23 @@
+# Maven build output
+target/
+backend/target/
+
+# Java
+*.class
+*.jar
+*.war
+*.ear
+
+# Spring Boot
+*.log
+application-local.properties
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# OS files
+.DS_Store
+Thumbs.db
