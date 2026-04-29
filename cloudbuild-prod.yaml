@@ -1,0 +1,113 @@
+# Production deployment pipeline
+# This file is NEVER triggered automatically.
+# You must manually run it AFTER verifying staging.
+# It deploys the EXACT same image that was tested on staging.
+
+steps:
+
+  # ── STEP 1: Verify the image exists before deploying ──────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "Verify Image Exists"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        echo "Checking image exists: $_IMAGE_TAG"
+        gcloud artifacts docker images describe \
+          us-central1-docker.pkg.dev/$PROJECT_ID/todo-repo/todo-app:$_IMAGE_TAG \
+          || (echo "ERROR: Image $_IMAGE_TAG not found in registry" && exit 1)
+        echo "Image verified. Proceeding to production deploy."
+
+  # ── STEP 2: Deploy to PRODUCTION ───────────────────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "Deploy to Production"
+    entrypoint: "gcloud"
+    args:
+      - "run"
+      - "deploy"
+      - "todo-app-prod"
+      - "--image=us-central1-docker.pkg.dev/$PROJECT_ID/todo-repo/todo-app:$_IMAGE_TAG"
+      - "--region=us-central1"
+      - "--platform=managed"
+      - "--allow-unauthenticated"
+      - "--port=8080"
+      - "--memory=512Mi"
+      - "--cpu=1"
+      - "--min-instances=1"
+      - "--max-instances=10"
+      - "--set-env-vars=SPRING_PROFILES_ACTIVE=prod,APP_ENV=production,IMAGE_TAG=$_IMAGE_TAG"
+      - "--no-traffic"
+    # --no-traffic deploys new version but sends 0% traffic to it yet
+    waitFor: ["Verify Image Exists"]
+
+  # ── STEP 3: Run smoke test on new prod revision ────────────────────
+  - name: "gcr.io/cloud-builders/curl"
+    id: "Smoke Test"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        NEW_URL=$(gcloud run services describe todo-app-prod \
+          --region=us-central1 \
+          --format='value(status.traffic[0].url)' 2>/dev/null || \
+          gcloud run services describe todo-app-prod \
+          --region=us-central1 \
+          --format='value(status.url)')
+        echo "Running smoke test on: $$NEW_URL"
+        STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 $$NEW_URL)
+        if [ "$$STATUS" = "200" ] || [ "$$STATUS" = "301" ] || [ "$$STATUS" = "302" ]; then
+          echo "Smoke test passed (HTTP $$STATUS)"
+        else
+          echo "Smoke test FAILED (HTTP $$STATUS) — aborting prod rollout"
+          exit 1
+        fi
+    waitFor: ["Deploy to Production"]
+
+  # ── STEP 4: Shift 100% traffic to new revision ─────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "Shift Traffic to Production"
+    entrypoint: "gcloud"
+    args:
+      - "run"
+      - "services"
+      - "update-traffic"
+      - "todo-app-prod"
+      - "--to-latest"
+      - "--region=us-central1"
+    waitFor: ["Smoke Test"]
+
+  # ── STEP 5: Grant public access ────────────────────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "Allow Production Public Access"
+    entrypoint: "gcloud"
+    args:
+      - "run"
+      - "services"
+      - "add-iam-policy-binding"
+      - "todo-app-prod"
+      - "--region=us-central1"
+      - "--member=allUsers"
+      - "--role=roles/run.invoker"
+    waitFor: ["Shift Traffic to Production"]
+
+  # ── STEP 6: Print production URL ───────────────────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "Print Production URL"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        URL=$(gcloud run services describe todo-app-prod \
+          --region=us-central1 \
+          --format='value(status.url)')
+        echo "============================================"
+        echo "PRODUCTION DEPLOYED SUCCESSFULLY"
+        echo "PRODUCTION URL: $$URL"
+        echo "IMAGE TAG:      $_IMAGE_TAG"
+        echo "============================================"
+    waitFor: ["Allow Production Public Access"]
+
+timeout: "600s"
+
+options:
+  logging: CLOUD_LOGGING_ONLY

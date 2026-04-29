@@ -1,6 +1,6 @@
 steps:
 
-  # Step 1: Build Docker image (Maven build happens inside Dockerfile multi-stage)
+  # ── STEP 1: Build Docker image ─────────────────────────────────────
   - name: "gcr.io/cloud-builders/docker"
     id: "Build Image"
     args:
@@ -10,23 +10,25 @@ steps:
       - "-t"
       - "us-central1-docker.pkg.dev/$PROJECT_ID/todo-repo/todo-app:latest"
       - "."
+    # This runs from the root where Dockerfile lives
 
-  # Step 2: Push image to Artifact Registry
+  # ── STEP 2: Push image to Artifact Registry ────────────────────────
   - name: "gcr.io/cloud-builders/docker"
     id: "Push Image"
     args:
       - "push"
       - "--all-tags"
       - "us-central1-docker.pkg.dev/$PROJECT_ID/todo-repo/todo-app"
+    waitFor: ["Build Image"]
 
-  # Step 3: Deploy to Cloud Run
+  # ── STEP 3: Deploy to STAGING only ────────────────────────────────
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
-    id: "Deploy to Cloud Run"
+    id: "Deploy to Staging"
     entrypoint: "gcloud"
     args:
       - "run"
       - "deploy"
-      - "todo-app"
+      - "todo-app-staging"
       - "--image=us-central1-docker.pkg.dev/$PROJECT_ID/todo-repo/todo-app:$SHORT_SHA"
       - "--region=us-central1"
       - "--platform=managed"
@@ -34,7 +36,42 @@ steps:
       - "--port=8080"
       - "--memory=512Mi"
       - "--cpu=1"
+      - "--min-instances=0"
+      - "--max-instances=3"
+      - "--set-env-vars=SPRING_PROFILES_ACTIVE=staging,APP_ENV=staging,IMAGE_TAG=$SHORT_SHA"
+    waitFor: ["Push Image"]
 
+  # ── STEP 4: Grant public access to staging ─────────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "Allow Staging Public Access"
+    entrypoint: "gcloud"
+    args:
+      - "run"
+      - "services"
+      - "add-iam-policy-binding"
+      - "todo-app-staging"
+      - "--region=us-central1"
+      - "--member=allUsers"
+      - "--role=roles/run.invoker"
+    waitFor: ["Deploy to Staging"]
+
+  # ── STEP 5: Print staging URL for easy access ──────────────────────
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "Print Staging URL"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        URL=$(gcloud run services describe todo-app-staging \
+          --region=us-central1 \
+          --format='value(status.url)')
+        echo "======================================"
+        echo "STAGING URL: $$URL"
+        echo "IMAGE TAG:   $SHORT_SHA"
+        echo "======================================"
+    waitFor: ["Allow Staging Public Access"]
+
+# Store built images
 images:
   - "us-central1-docker.pkg.dev/$PROJECT_ID/todo-repo/todo-app:$SHORT_SHA"
   - "us-central1-docker.pkg.dev/$PROJECT_ID/todo-repo/todo-app:latest"
